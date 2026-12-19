@@ -17,7 +17,8 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     outputs:
-      configSha: ${{ steps.config_commit.outputs.sha }}
+      changed: ${{ steps.auto_commit.outputs.changes_detected }}
+      configSha: ${{ steps.auto_commit.outputs.commit_hash }}
 
     steps:
       - name: Checkout repo
@@ -56,13 +57,9 @@ jobs:
           commit_message: "${{ steps.process_data.outputs.commit_msg }}"
           file_pattern: 'config/TournamentConfig.json'
 
-      - name: Capture Config Commit
-        id: config_commit
-        shell: bash
-        run: echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
-
   apply:
     needs: sync
+    if: needs.sync.outputs.changed == 'true'
     uses: ./.github/workflows/kv.yml
     with:
       clear: false
