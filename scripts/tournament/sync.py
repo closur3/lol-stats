@@ -176,6 +176,31 @@ def log_tree(lines: list) -> None:
     for line in lines:
         print(line, flush=True)
 
+def log_json(payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+
+def log_fetch_summary(
+    fetch_result: dict,
+    discovery_count: int,
+    scope_count: int,
+    source_count: int,
+    elapsed: float,
+) -> None:
+    print(
+        f"::group::📥 抓取完成 | 发现: {discovery_count} 条 | "
+        f"作用域补全: {scope_count} 条 | 总计: {source_count} 条 | "
+        f"耗时: {elapsed:.1f}s",
+        flush=True,
+    )
+    log("原始数据:")
+    log_json(fetch_result["discoveryRawRows"])
+    if fetch_result["reconciliationQueries"]:
+        log("补全条件:")
+        log_json(fetch_result["reconciliationQueries"])
+        log("补全数据:")
+        log_json(fetch_result["reconciliationRawRows"])
+    print("::endgroup::", flush=True)
+
 def cargo_string_literal(value, label: str) -> str:
     text = str(value)
     if not text:
@@ -256,7 +281,6 @@ def make_session(url: str, bot_user: str, bot_pass: str) -> requests.Session:
                 }, timeout=15).json()
 
                 if login_res.get("login", {}).get("result") == "Success":
-                    log(f"🚀 认证成功 | 用户: {bot_user}")
                     return session
                 else:
                     log(f"⚠️ 认证失败 | 重试 {attempt}/{MAX_LOGIN_ATTEMPTS} | {json.dumps(login_res, ensure_ascii=False)}")
@@ -449,14 +473,21 @@ def build_discovery_window_where(today_utc) -> str:
         f"DateStart <= {cargo_string_literal(latest_start, 'DateStart')}",
     ])
 
+def build_discovery_conditions(today_utc) -> dict:
+    return {
+        "todayUtc": str(today_utc),
+        "discoveryDays": SYNC_CONFIG["discoveryDays"],
+        "query": tournament_query(build_discovery_window_where(today_utc)),
+    }
+
 def chunked(values: list, size: int):
     for index in range(0, len(values), size):
         yield values[index:index + size]
 
-def fetch_tournament_source_rows(session, url: str, old_active: list, today_utc) -> list:
-    discovery_rows = deduplicate_source_rows(
-        fetch_cargo(session, url, tournament_query(build_discovery_window_where(today_utc)))
-    )
+def fetch_tournament_source_rows(session, url: str, old_active: list, discovery_query: dict) -> dict:
+    discovery_raw_rows = fetch_cargo(session, url, discovery_query)
+    discovery_rows = deduplicate_source_rows(discovery_raw_rows)
+
     discovery_pages = {item["title"]["OverviewPage"] for item in discovery_rows}
     active_pages = {
         page
@@ -464,14 +495,22 @@ def fetch_tournament_source_rows(session, url: str, old_active: list, today_utc)
         for page in overview_page_names(tournament)
     }
     missing_active_pages = sorted(active_pages - discovery_pages)
-    reconciliation_rows = []
+    reconciliation_queries = []
+    reconciliation_raw_rows = []
     for pages in chunked(missing_active_pages, 40):
         where = build_field_condition("OverviewPage", pages)
-        reconciliation_rows.extend(fetch_cargo(session, url, tournament_query(where)))
+        query = tournament_query(where)
+        reconciliation_queries.append(query)
+        reconciliation_raw_rows.extend(fetch_cargo(session, url, query))
 
-    source_rows = deduplicate_source_rows(discovery_rows + reconciliation_rows)
+    source_rows = deduplicate_source_rows(discovery_rows + reconciliation_raw_rows)
     assert_active_source_complete(old_active, source_rows)
-    return source_rows
+    return {
+        "sourceRows": source_rows,
+        "discoveryRawRows": discovery_raw_rows,
+        "reconciliationQueries": reconciliation_queries,
+        "reconciliationRawRows": reconciliation_raw_rows,
+    }
 
 def attach_team_maps(
     session,
@@ -1086,7 +1125,7 @@ def read_optional_string(row: dict, field: str):
 
 def classify_tournament_rows(source_rows: list, active_overview_pages: set) -> dict:
     eligible_rows = []
-    blocked_count = 0
+    blocked_rows = []
     deferred_rows = []
 
     for item in source_rows:
@@ -1113,7 +1152,7 @@ def classify_tournament_rows(source_rows: list, active_overview_pages: set) -> d
             SYNC_CONFIG["whitelist"],
             SYNC_CONFIG["blacklist"],
         )
-        if eligibility == "undetermined":
+        if eligibility["status"] == "undetermined":
             missing_fields = missing_string_fields(
                 row,
                 (
@@ -1132,14 +1171,18 @@ def classify_tournament_rows(source_rows: list, active_overview_pages: set) -> d
                 )
             deferred_rows.append({"overviewPage": overview_page, "missingFields": missing_fields})
             continue
-        if eligibility == "ineligible":
-            blocked_count += 1
+        if eligibility["status"] == "ineligible":
+            blocked_rows.append({
+                "overviewPage": overview_page,
+                "name": row["Name"],
+                "reason": eligibility["reason"],
+            })
             continue
         eligible_rows.append(item)
 
     return {
         "eligibleRows": eligible_rows,
-        "blockedCount": blocked_count,
+        "blockedRows": blocked_rows,
         "deferredRows": deferred_rows,
     }
 
@@ -1521,9 +1564,7 @@ def log_group_summary(
     groups: dict,
     deferred_rows: list,
 ) -> None:
-    log("")
-    log(f"⚙️ 处理阶段 ({source_count} 条 → {len(groups['mainEvents'])} 条)")
-    lines = [f"├─ 🚫 拦截: {classification['blockedCount']} 条"]
+    lines = [f"├─ 🚫 拦截: {len(classification['blockedRows'])} 条"]
     if deferred_rows:
         lines.append(f"├─ ⏳ 待完善: {len(deferred_rows)} 条")
         for row in deferred_rows:
@@ -1547,6 +1588,20 @@ def log_group_summary(
     for postseason_name, reason in groups["independentPostseason"]:
         lines.append(f"├─ 📌 独立季后赛: {postseason_name} | {reason}")
     lines.append(f"└─ 🏟️ 最终赛事: {len(groups['mainEvents'])} 条")
+    log("")
+    print(
+        f"::group::⚙️ 处理阶段 ({source_count} 条 → {len(groups['mainEvents'])} 条)",
+        flush=True,
+    )
+    log("拦截明细:")
+    log_json({
+        "regions": SYNC_CONFIG["regions"],
+        "whitelist": SYNC_CONFIG["whitelist"],
+        "blacklist": SYNC_CONFIG["blacklist"],
+        "tournamentLevel": "Primary",
+        "blockedRows": classification["blockedRows"],
+    })
+    print("::endgroup::", flush=True)
     log_tree(lines)
 
 
@@ -1767,8 +1822,20 @@ def run_tournament_config_sync():
     old_active = old_config["active"]
     old_archive = old_config["archive"]
     url = "https://lol.fandom.com/api.php"
-    session = make_session(url, os.environ.get("FANDOM_BOT_USERNAME"), os.environ.get("FANDOM_BOT_PASSWORD"))
-    discovery_rows = fetch_tournament_source_rows(session, url, old_active, today_utc)
+    bot_user = os.environ.get("FANDOM_BOT_USERNAME")
+    session = make_session(url, bot_user, os.environ.get("FANDOM_BOT_PASSWORD"))
+    discovery_conditions = build_discovery_conditions(today_utc)
+    print(f"::group::🚀 认证成功 | 用户: {bot_user}", flush=True)
+    log("抓取条件:")
+    log_json(discovery_conditions)
+    print("::endgroup::", flush=True)
+    fetch_result = fetch_tournament_source_rows(
+        session,
+        url,
+        old_active,
+        discovery_conditions["query"],
+    )
+    discovery_rows = fetch_result["sourceRows"]
     active_overview_pages = {
         page
         for tournament in old_active
@@ -1811,10 +1878,12 @@ def run_tournament_config_sync():
         url,
         sorted(node_result["nodes"]),
     )
-    log(
-        f"📥 抓取完成 | 发现: {len(discovery_rows)} 条 | "
-        f"作用域补全: {len(scope_rows)} 条 | 总计: {len(source_rows)} 条 | "
-        f"耗时: {time.time() - start_time:.1f}s"
+    log_fetch_summary(
+        fetch_result,
+        len(discovery_rows),
+        len(scope_rows),
+        len(source_rows),
+        time.time() - start_time,
     )
 
     groups = group_tournament_nodes(

@@ -97,31 +97,25 @@ def assert_boolean_field(row: dict, field: str) -> None:
         raise ValueError(f"Tournament {field} must be 0 or 1: {row['OverviewPage']}")
 
 
-def classify_tournament_eligibility(row: dict, regions: list, whitelist: list, blacklist: list) -> str:
+def classify_tournament_eligibility(row: dict, regions: list, whitelist: list, blacklist: list) -> dict:
     name = row["Name"]
     overview_page = row["OverviewPage"]
     assert_boolean_field(row, "IsPlayoffs")
-    whitelisted = matches_tournament_filter(name, overview_page, whitelist)
-    blacklisted = matches_tournament_filter(name, overview_page, blacklist)
-    if whitelisted:
-        return "eligible"
-    if blacklisted:
-        return "ineligible"
+    if matches_tournament_filter(name, overview_page, whitelist):
+        return {"status": "eligible", "reason": "whitelist"}
+    if matches_tournament_filter(name, overview_page, blacklist):
+        return {"status": "ineligible", "reason": "blacklist"}
 
     tournament_level = row.get("TournamentLevel")
     region = row.get("Region")
     if isinstance(tournament_level, str) and tournament_level and tournament_level != "Primary":
-        return "ineligible"
+        return {"status": "ineligible", "reason": f"tournamentLevel={tournament_level}"}
     if isinstance(region, str) and region and region not in regions:
-        return "ineligible"
+        return {"status": "ineligible", "reason": f"region={region}"}
 
-    filter_values = (tournament_level, region)
-    if any(
-        not isinstance(value, str) or not value
-        for value in filter_values
-    ):
-        return "undetermined"
-    return "eligible"
+    if any(not isinstance(value, str) or not value for value in (tournament_level, region)):
+        return {"status": "undetermined", "reason": "missing filters"}
+    return {"status": "eligible", "reason": "matched"}
 
 
 def deduplicate_source_rows(rows: list) -> list:
